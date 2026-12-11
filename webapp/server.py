@@ -10,16 +10,19 @@ Pages (client-side routes, all served index.html):
     /login
     /privacy, /terms        the public privacy policy and terms (served by the API, not the SPA)
     /mcp/<token>            the MCP server for Claude (webapp/mcp_server.py; its own token, not the login)
+    POST /api/upload/<id>   an on-prem store's POS machine sends its LifeSaver data (webapp/upload.py;
+                            a per-store token, not the login)
 
 Data comes from ``webapp.data.manager`` (see there); payloads are cached until any store's data
 changes. Who sees what is users.py's call: every /api/stores/<id>/... route checks it (see _visible),
-and a store someone may not see answers 404 just like one that doesn't exist. Env: STORES_FILE, STORE_<ID>_DATA, USERS_URI, SESSION_SECRET, AUTH_DISABLED=1 (local).
+and a store someone may not see answers 404 just like one that doesn't exist. Env: STORES_FILE, STORE_<ID>_DATA, USERS_URI, SESSION_SECRET, UPLOAD_TOKENS, AUTH_DISABLED=1 (local).
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +39,7 @@ from lsreports import presets, semantic
 from . import auth
 from . import users
 from . import mcp_server
+from . import upload
 from .data import manager
 from .insights import insights
 from .legal import PRIVACY_HTML, TERMS_HTML
@@ -250,6 +254,21 @@ def run_sql(store_id: str, body: SqlIn):
     except Exception as e:
         raise HTTPException(400, str(e))
     return {"columns": cols, "rows": rows[:5000], "truncated": len(rows) > 5000}
+
+
+# --- data uploads from on-prem POS machines (webapp/upload.py) ------------------------
+
+@app.post("/api/upload/{store_id}", status_code=201)
+async def upload_data(store_id: str, request: Request):
+    store = next((s.store for s in manager.snapshot().stores if s.store.id == store_id), None)
+    try:
+        upload.authorize(store, request.headers.get("authorization"))
+        with tempfile.TemporaryDirectory() as d:
+            stored = await upload.receive(store, request.stream(), Path(d) / "upload.zip",
+                                          request.headers.get("content-length"))
+    except upload.UploadError as e:
+        return JSONResponse({"detail": e.detail}, status_code=e.status)
+    return stored.as_json(store)
 
 
 # --- frontend -----------------------------------------------------------------------

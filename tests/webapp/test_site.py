@@ -271,7 +271,9 @@ def test_an_admin_sees_every_store_the_overview_and_the_pool(signed_in):
 
 def test_every_store_route_checks_access():
     """A new /api/stores/{store_id}/... route that forgets the check would leak every store to owners."""
-    routes = [r for r in server.app.routes if "{store_id}" in getattr(r, "path", "")]
+    # /api/upload/{store_id} is the exception: no login, its own per-store token (tests/webapp/test_upload.py)
+    routes = [r for r in server.app.routes if "{store_id}" in getattr(r, "path", "")
+              and not r.path.startswith("/api/upload/")]
     assert len(routes) == len(STORE_ROUTES)
     for r in routes:
         assert any(d.call is server._visible for d in r.dependant.dependencies), r.path

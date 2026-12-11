@@ -18,7 +18,7 @@ stores.toml ──▶ webapp.data.DataManager ──▶ webapp.views / insights 
 
 | | **cloud** | **on-prem** |
 |---|---|---|
-| Source | Lifesaver Cloud's Work Order List report, scraped daily | the store's own LifeSaver database files, uploaded by the owner to Drive |
+| Source | Lifesaver Cloud's Work Order List report, scraped daily | the store's own LifeSaver database files, sent by its POS machine to [`POST /api/upload/<id>`](#pos-uploads-post-apiuploadid) or dropped into the shared Drive folder by hand |
 | Detail | work orders only → the dashboard, and Reports on the Work Order List's fields (customers, dates, status, price, discount) | the full database → the dashboard, **in-store detail**, and Reports on every field (salesperson, components, vendors, cost/margin, tax) |
 | Customers | matched by name | LifeSaver customer number |
 | "Today" | the clock (daily sync) | the newest order in the upload |
@@ -163,6 +163,51 @@ In claude.ai: Settings → Connectors → Add custom connector, paste the URL, l
 For Claude Code: `claude mcp add --transport http frame-shop "<url>"`. There is no OAuth: the URL is the
 credential (it also appears in Cloud Run's request logs), so treat it like a password. Wrong or missing
 tokens get a 404; without `MCP_TOKEN` on Cloud Run the endpoint is off and the site runs as usual.
+
+## POS uploads (`POST /api/upload/<id>`)
+
+An on-prem store's POS machine can send its LifeSaver data straight to the site (`upload.py`), instead
+of anyone dragging files into the Drive folder. The Drive folder keeps working for manual uploads.
+The upload is only stored, in an inbox beside the store's published data
+(`gs://frame-shop-511616-lifesaver-data/uploads/<id>/<UTC time>-<sha256[:12]>.zip`). The ingest workflow
+(`mason-ingest.yml`, every 6 h) checks that inbox and the Drive folder, takes the newest upload from
+either, and checks and publishes it the same way. See [cloud/DEPLOY.md §3](../cloud/DEPLOY.md).
+
+**Contract for the uploader binary:**
+
+```
+POST https://<site>/api/upload/<store id>
+Authorization: Bearer <that store's upload token>
+Content-Type: application/zip
+<body: a zip of LifeSaver's data tables>
+```
+
+- **Body**: a zip holding `ticket.dbf ticket.fpt lifecust.dbf billsum.dbf bill.dbf payment.dbf
+  paydetail.dbf moulding.dbf mat.dbf` from the LifeSaver data folder. Any folder layout and filename
+  case work, and other files are ignored. The nine tables zip to ~8 MB. **Don't send the whole
+  program folder**: the limit is 30 MiB, because Cloud Run refuses bodies over 32 MiB.
+- **201** `{"store", "stored", "bytes", "sha256", "tables", "message"}`: stored. Publishing happens
+  on the next ingest run.
+- **400** `{"detail": "..."}`: not a zip, corrupt, or missing tables. Retrying the same bytes won't help.
+- **401**: bad or missing token, unknown store, or a cloud store (all look the same).
+- **413**: too big. **5xx** / network error: retry later (back off for a few minutes).
+- Sending the same data twice is harmless: identical bytes are recognised and processed once.
+  Once a night is plenty.
+
+```bash
+webapp/upload_token.sh wheatons            # mint/rotate a store's token; prints the URL + token once
+webapp/upload_token.sh wheatons --revoke   # that store can no longer upload
+webapp/upload_token.sh --list
+# test from anywhere:
+curl -fsS -X POST "$URL/api/upload/wheatons" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/zip" --data-binary @lifesaver-data.zip
+```
+
+Tokens are JSON `{"<store id>": "<token>"}` in the secret `frame-shop-upload-tokens` (env
+`UPLOAD_TOKENS`). They're separate from the site login and the MCP token. A token can only add files
+to its own store's inbox, and even then nothing goes live unless it passes the ingest checks. The
+website's service account can create objects only under `uploads/` (an IAM condition `deploy.sh` sets),
+never overwrite.
 
 ## Checks
 

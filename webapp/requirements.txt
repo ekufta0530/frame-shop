@@ -4,3 +4,4 @@ pydantic>=2.7
 pydantic-settings>=2.3
 google-cloud-storage>=2.19
 mcp>=2.1
+dbfread>=2.0.7   # sqlite_extract.extract: upload.py checks POS uploads with its find_needed

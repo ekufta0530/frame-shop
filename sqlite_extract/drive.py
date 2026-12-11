@@ -36,7 +36,8 @@ class Upload:
 
     kind: str                        # "zip" | "folder"
     label: str                       # human-readable, for logs/state
-    files: dict[str, dict]           # local name -> Drive file resource
+    files: dict[str, dict]           # local name -> Drive file resource (or a GCS object shaped like one)
+    source: str = "drive"            # "drive" | "api" (sqlite_extract.inbox)
     changed_at: datetime = field(init=False)
     key: str = field(init=False)     # content identity: changes iff the bytes do
 
@@ -128,8 +129,9 @@ def find_uploads(drive: Drive, root_id: str) -> list[Upload]:
     return sorted(uploads, key=lambda u: u.changed_at, reverse=True)
 
 
-def fetch(drive: Drive, upload: Upload, dest: Path) -> Path:
-    """Download ``upload`` into ``dest``; returns the zip path or the folder of NEEDED files."""
+def fetch(drive, upload: Upload, dest: Path) -> Path:
+    """Download ``upload`` into ``dest`` with ``drive`` (a Drive, or an inbox.Inbox for API uploads);
+    returns the zip path or the folder of NEEDED files."""
     dest.mkdir(parents=True, exist_ok=True)
     for name, f in upload.files.items():
         drive.download(f["id"], dest / name)

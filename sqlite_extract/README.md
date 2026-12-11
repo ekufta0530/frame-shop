@@ -13,7 +13,8 @@ uploads a copy of their LifeSaver folder, and this package turns it into:
   itself whenever a new copy appears (a second or so). It is never stored.
 
 ```
-owner's Drive upload ─▶ drive.py ─▶ extract.py ─▶ ingest.py checks ─▶ gs://…/lifesaver.sqlite
+owner's Drive upload ─▶ drive.py ─┐
+POS POST /api/upload ─▶ inbox.py ─┴▶ extract.py ─▶ ingest.py checks ─▶ gs://…/lifesaver.sqlite
  (zip or folder)        (download    (9 .dbf/.fpt    (not older/smaller       │
                          newest)      → SQLite)       than live)              ▼
                                                      the website (webapp.data): importer.py ─▶ mason.db ─▶ Mason dashboard
@@ -27,6 +28,7 @@ layer, and both outputs are rebuilt from scratch on every run.
 | File | Role |
 |---|---|
 | `drive.py` | Lists the shared Drive folder (recursively, including shared drives). It picks the newest **upload**, which is either any zip under the folder or any folder that holds `ticket.dbf` plus the other needed files. Downloads only those files from a folder upload. A zip is downloaded whole, because Drive can't look inside it. |
+| `inbox.py` | The website's upload inbox (`gs://…/uploads/<store>/`, filled by `POST /api/upload/<store>`, see [`webapp/upload.py`](../webapp/upload.py)). Each zip there becomes an upload, like a zip in Drive. |
 | `extract.py` | `.dbf`/`.fpt` files (a folder, or a zip) → `lifesaver.sqlite`. Of the 8k+ files in a LifeSaver install, only the 9 in `extract.NEEDED` are read. A zip is never unpacked wholesale; only those members are copied out, under flat lowercase names. |
 | `ingest.py` | The two steps `ingest.sh` calls: `check` (is there a new, finished upload?) and `run` (download → extract → compare with live → write `state.json`). |
 | `ingest.sh` | Wraps `ingest.py` with the GCS reads/writes. This is what [`mason-ingest.yml`](../.github/workflows/mason-ingest.yml) runs every 6 hours. |
@@ -34,13 +36,16 @@ layer, and both outputs are rebuilt from scratch on every run.
 
 ## The ingest, step by step
 
-1. **Find.** Take the newest upload under the Drive folder. An upload's time
-   is the later of each file's `modifiedTime` and `createdTime`. Browser uploads
-   can keep the file's old mtime, so `createdTime` is when it reached Drive.
-2. **Wait until it settles.** If anything in it changed in the last 30 minutes
-   (`ingest.SETTLE`), it may still be uploading. Exit and retry next run.
+1. **Find.** Take the newest upload under the Drive folder or in the API inbox,
+   whichever is newer. A Drive upload's time is the later of each file's
+   `modifiedTime` and `createdTime`. Browser uploads can keep the file's old
+   mtime, so `createdTime` is when it reached Drive. An inbox zip's time is when
+   the website stored it.
+2. **Wait until it settles (Drive only).** If anything in it changed in the last 30 minutes
+   (`ingest.SETTLE`), it may still be uploading. Exit and retry next run. Inbox
+   objects are written whole, so they skip this step.
 3. **Skip if already seen.** Each upload has a content key, a hash of its
-   files' names + Drive MD5s. If the key matches `state.json`'s last key,
+   files' names + MD5s (the same bytes give the same key via Drive or the API). If the key matches `state.json`'s last key,
    nothing happens, whatever the last outcome was. Re-uploading the same bytes
    doesn't retrigger; changing any needed file does.
 4. **Build.** Download → keep only the needed files (`raw/`) → `extract()` →

@@ -1,7 +1,8 @@
 name: mason data from drive
 
-# Every 6 hours: if the Mason owner has dropped a new LifeSaver upload (zip or
-# folder) into the shared Drive folder, rebuild lifesaver.sqlite from it, check
+# Every 6 hours: if there's a new LifeSaver upload -- dropped into the shared Drive
+# folder by the owner (zip or folder), or sent by the POS machine to the website's
+# POST /api/upload/wheatons (gs://.../uploads/wheatons/) -- rebuild lifesaver.sqlite from it, check
 # it isn't older/smaller than the live one, and publish it. The website
 # picks the new file up within ten minutes. A run with nothing new takes a few Drive API calls and exits.
 #
@@ -26,8 +27,7 @@ env:
 
 jobs:
   ingest:
-    # skipped (not failed) until DEPLOY.md §3 setup sets the folder variable
-    if: vars.MASON_DRIVE_FOLDER_ID != ''
+    # Drive is checked only while the MASON_DRIVE_FOLDER_ID variable is set; the API inbox always
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,7 +51,7 @@ jobs:
           project_id: frame-shop-511616
 
       - id: ingest
-        name: Pull new upload from Drive -> lifesaver.sqlite
+        name: Pull new upload (Drive or API inbox) -> lifesaver.sqlite
         env:
           DRIVE_FOLDER_ID: ${{ vars.MASON_DRIVE_FOLDER_ID }}
           DRIVE_TOKEN: ${{ steps.auth.outputs.access_token }}

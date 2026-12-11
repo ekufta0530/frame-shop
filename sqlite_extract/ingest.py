@@ -1,20 +1,27 @@
-"""Drive folder -> validated ``lifesaver.sqlite``: the Mason store's hands-off data refresh.
+"""Drive folder / API inbox -> validated ``lifesaver.sqlite``: the on-prem store's hands-off data refresh.
 
-    python -m sqlite_extract.ingest check --folder ID --state state.json --candidate cand.json
+    python -m sqlite_extract.ingest check [--folder ID] [--inbox gs://BUCKET/uploads/STORE/] \\
+                                          --state state.json --candidate cand.json
     python -m sqlite_extract.ingest run   --candidate cand.json --state state.json \\
                                           --current live.sqlite --work DIR
 
-``check`` looks for the newest upload in the Drive folder and writes
-``--candidate`` only if it is new (its content key differs from the last one
-processed) and settled (untouched for ``SETTLE``, so a half-finished upload is
-left alone). ``run`` downloads it, keeps just the needed .dbf files
+Uploads come from two places, and the newest one from either wins: the shared
+Drive folder (``--folder``: the owner's manual uploads) and the website's upload
+inbox (``--inbox``: what the POS machine sends to ``POST /api/upload/<store>``,
+see ``webapp/upload.py`` and ``sqlite_extract/inbox.py``).
+
+``check`` finds the newest upload and writes ``--candidate`` only if it is new
+(its content key differs from the last one processed) and, for Drive, settled
+(untouched for ``SETTLE``, so a half-finished upload is left alone; an inbox
+object is always complete). ``run`` downloads it, keeps just the needed .dbf files
 (``DIR/raw/``), rebuilds ``DIR/lifesaver.sqlite`` and refuses to hand it over if
 it looks older or smaller than ``--current`` -- an old backup or a partial copy
 must never replace good data. Either way ``--state`` records the outcome, so a
 rejected upload fails once rather than on every scheduled run.
 
 ``sqlite_extract/ingest.sh`` wraps both with the GCS reads/writes.
-The Drive token comes from ``$DRIVE_TOKEN`` (scope ``drive.readonly``).
+The Drive token comes from ``$DRIVE_TOKEN`` (scope ``drive.readonly``), the
+inbox's from ``$GCS_TOKEN`` (read access to the bucket).
 """
 
 from __future__ import annotations
@@ -28,7 +35,9 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sqlite_extract import inbox as inbox_mod
 from sqlite_extract.drive import Drive, Upload, fetch, find_uploads
+from sqlite_extract.inbox import Inbox
 from sqlite_extract.extract import extract, unpack_needed
 
 SETTLE = timedelta(minutes=30)
@@ -46,16 +55,19 @@ def _save(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, default=str) + "\n")
 
 
-def check(drive: Drive, folder_id: str, state: dict, *, force: bool = False,
-          now: datetime | None = None) -> Upload | None:
+def check(drive: Drive | None, folder_id: str | None, state: dict, *, inbox: Inbox | None = None,
+          force: bool = False, now: datetime | None = None) -> Upload | None:
     """The upload to process next, or None (nothing there, nothing new, or still uploading)."""
-    uploads = find_uploads(drive, folder_id)
+    uploads = find_uploads(drive, folder_id) if drive is not None and folder_id else []
+    if inbox is not None:
+        uploads = sorted(uploads + inbox_mod.find_uploads(inbox), key=lambda u: u.changed_at, reverse=True)
     if not uploads:
-        print("no LifeSaver upload (zip or folder with ticket.dbf) in the Drive folder")
+        print("no LifeSaver upload (zip or folder with ticket.dbf) in the Drive folder or the upload inbox")
         return None
     up = uploads[0]
-    print(f"newest upload: {up.label} ({up.kind}), changed {up.changed_at:%Y-%m-%d %H:%M} UTC, key {up.key}")
-    if (now or _now()) - up.changed_at < SETTLE:
+    print(f"newest upload: {up.label} ({up.kind}, via {up.source}), "
+          f"changed {up.changed_at:%Y-%m-%d %H:%M} UTC, key {up.key}")
+    if up.source == "drive" and (now or _now()) - up.changed_at < SETTLE:
         print(f"changed under {SETTLE} ago -- may still be uploading; next run will pick it up")
         return None
     if up.key == state.get("key") and not force:
@@ -86,14 +98,16 @@ def problems(new: dict, current: dict | None) -> list[str]:
     return out
 
 
-def run(drive: Drive, cand: dict, current: Path | None, work: Path, *, force: bool = False) -> dict:
-    """Build ``work/lifesaver.sqlite`` from candidate ``cand``. Returns the new state record."""
-    state = {"key": cand["key"], "label": cand["label"], "changed_at": cand["changed_at"],
+def run(drive: Drive | Inbox, cand: dict, current: Path | None, work: Path, *, force: bool = False) -> dict:
+    """Build ``work/lifesaver.sqlite`` from candidate ``cand``, downloaded with ``drive`` (the
+    candidate's source: a Drive, or the Inbox for API uploads). Returns the new state record."""
+    source = cand.get("source", "drive")
+    state = {"key": cand["key"], "label": cand["label"], "source": source, "changed_at": cand["changed_at"],
              "at": _now().isoformat(timespec="seconds")}
     raw, out = work / "raw", work / "lifesaver.sqlite"
     shutil.rmtree(work, ignore_errors=True)
-    up = Upload(cand["kind"], cand["label"], cand["files"])
-    got = fetch(drive, up, work / "download")  # Drive/network errors raise: retried next run
+    up = Upload(cand["kind"], cand["label"], cand["files"], source=source)
+    got = fetch(drive, up, work / "download")  # Drive/GCS/network errors raise: retried next run
     try:
         if up.kind == "zip":
             unpack_needed(got, raw)
@@ -118,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check")
-    c.add_argument("--folder", required=True, help="Drive folder ID the owner uploads into")
+    c.add_argument("--folder", help="Drive folder ID the owner uploads into")
+    c.add_argument("--inbox", help="gs://BUCKET/uploads/STORE/ -- where POST /api/upload/STORE puts uploads")
     r = sub.add_parser("run")
     r.add_argument("--current", type=Path, help="live lifesaver.sqlite to compare against (optional)")
     r.add_argument("--work", type=Path, required=True)
@@ -128,16 +143,25 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--force", action="store_true", help="reprocess / publish despite checks")
     args = ap.parse_args(argv)
 
-    drive = Drive(os.environ["DRIVE_TOKEN"])
     state = _load(args.state)
     if args.cmd == "check":
+        if not (args.folder or args.inbox):
+            ap.error("check needs --folder, --inbox or both")
         args.candidate.unlink(missing_ok=True)
-        if up := check(drive, args.folder, state, force=args.force):
-            _save(args.candidate, {"kind": up.kind, "label": up.label, "key": up.key,
-                                   "changed_at": up.changed_at.isoformat(), "files": up.files})
+        drive = Drive(os.environ["DRIVE_TOKEN"]) if args.folder else None
+        inbox = Inbox(os.environ["GCS_TOKEN"], args.inbox) if args.inbox else None
+        if up := check(drive, args.folder, state, inbox=inbox, force=args.force):
+            _save(args.candidate, {"kind": up.kind, "label": up.label, "key": up.key, "source": up.source,
+                                   "inbox": args.inbox, "changed_at": up.changed_at.isoformat(),
+                                   "files": up.files})
         return 0
 
-    new_state = run(drive, _load(args.candidate), args.current, args.work, force=args.force)
+    cand = _load(args.candidate)
+    if cand.get("source") == inbox_mod.SOURCE:
+        client = Inbox(os.environ["GCS_TOKEN"], cand["inbox"])
+    else:
+        client = Drive(os.environ["DRIVE_TOKEN"])
+    new_state = run(client, cand, args.current, args.work, force=args.force)
     _save(args.state, new_state)
     print(f"{new_state['outcome']}: {new_state['detail']}")
     return 0 if new_state["outcome"] == "published" else 1

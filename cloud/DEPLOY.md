@@ -138,16 +138,24 @@ Adding another cloud store afterwards is a `stores.toml` entry plus its secret.
 
 ---
 
-## 3. Mason data from Google Drive (`.github/workflows/mason-ingest.yml`)
+## 3. Mason data from Google Drive or the upload API (`.github/workflows/mason-ingest.yml`)
 
-The Mason owner drops a copy of their LifeSaver folder (zipped or not) into a
-Drive folder shared with `gha-deployer`. Every 6 hours the workflow runs
-`sqlite_extract/ingest.sh`: newest upload → just the 9 needed `.dbf`/`.fpt`
+Data arrives two ways, and both feed the same job:
+
+- **Upload API** (automatic): the POS machine posts a zip of the data tables to
+  `POST https://<site>/api/upload/wheatons` (contract and tokens:
+  [webapp/README.md → POS uploads](../webapp/README.md#pos-uploads-post-apiuploadid)). The website
+  stores it in `gs://frame-shop-511616-lifesaver-data/uploads/wheatons/`.
+- **Drive** (manual): the owner drops a copy of their LifeSaver folder (zipped or not) into a
+  Drive folder shared with `gha-deployer`.
+
+Every 6 hours the workflow runs `sqlite_extract/ingest.sh`: newest upload from either source → just the 9 needed `.dbf`/`.fpt`
 files → `lifesaver.sqlite` → refuse it if it has fewer work orders/customers or
 an older latest order date than the live one → publish to
 `gs://frame-shop-511616-lifesaver-data/lifesaver.sqlite` (previous copy to
-`archive/`, source tables to `raw/<ts>/`). The website re-reads the file within ten minutes. Uploads
-changed in the last 30 min are left for the next run (still uploading). The
+`archive/`, source tables to `raw/<ts>/`). The website re-reads the file within ten minutes. Drive uploads
+changed in the last 30 min are left for the next run (still uploading); API
+uploads are always complete, so they're taken right away. The
 outcome is in `gs://frame-shop-511616-lifesaver-data/ingest/state.json`; a rejected
 upload fails the run once, then is skipped until a new upload arrives.
 
@@ -163,12 +171,20 @@ gcloud services enable drive.googleapis.com --project=$PROJECT
 gcloud storage buckets add-iam-policy-binding gs://$PROJECT-lifesaver-data \
   --member="serviceAccount:$SA" --role=roles/storage.objectAdmin
 
-# delete the extracted source tables after a year (they hold customer data)
-echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":365,"matchesPrefix":["raw/"]}}]}' > /tmp/lc.json
+# delete the extracted source tables after a year and API uploads after 30 days (they hold customer data)
+echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":365,"matchesPrefix":["raw/"]}},
+              {"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["uploads/"]}}]}' > /tmp/lc.json
 gcloud storage buckets update gs://$PROJECT-lifesaver-data --lifecycle-file=/tmp/lc.json
 ```
 
-Then:
+API uploads (the website's side, run once from a machine with gcloud as a project owner):
+
+```bash
+webapp/deploy.sh                    # creates secret frame-shop-upload-tokens, lets the site write uploads/ only
+webapp/upload_token.sh wheatons     # prints the upload URL + token for the POS machine's uploader
+```
+
+Drive:
 
 1. Create a Drive folder (e.g. "LifeSaver uploads"), **share it with
    `gha-deployer@frame-shop-511616.iam.gserviceaccount.com` as Viewer**, and share it
@@ -194,3 +210,6 @@ DRIVE_FOLDER_ID=<id> DRIVE_TOKEN=$(gcloud auth print-access-token \
   --impersonate-service-account=$SA --scopes=https://www.googleapis.com/auth/drive.readonly) \
   sqlite_extract/ingest.sh
 ```
+
+Leave `DRIVE_FOLDER_ID` unset to check only the API inbox (its token comes from your own
+`gcloud auth print-access-token`); `INBOX=off` checks only Drive.

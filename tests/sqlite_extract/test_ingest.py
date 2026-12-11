@@ -317,3 +317,81 @@ def test_corrupt_upload_is_rejected_not_crashed(tmp_path, monkeypatch):
     drive = FakeDrive([dfile("z", "bad.zip", ROOT, mime="application/zip")], {}, {"z": bad})
     rc, state = _cli(tmp_path, drive, monkeypatch)
     assert rc == 1 and state["outcome"] == "rejected" and "BadZipFile" in state["detail"]
+
+
+# ---- the API upload inbox (POST /api/upload/<store> -> gs://.../uploads/<store>/) ----------
+
+from sqlite_extract import inbox as inbox_mod  # noqa: E402
+from sqlite_extract.inbox import Inbox  # noqa: E402
+
+INBOX = "gs://bkt/uploads/wheatons/"
+
+
+class FakeInbox(Inbox):
+    """The inbox bucket in memory: ``objects`` maps object name -> (local path, created)."""
+
+    def __init__(self, objects):
+        super().__init__("token", INBOX)
+        self.objects = objects
+
+    def list(self):
+        import base64, hashlib
+        return [{"name": n, "timeCreated": at.isoformat().replace("+00:00", "Z"), "size": str(p.stat().st_size),
+                 "md5Hash": base64.b64encode(hashlib.md5(p.read_bytes()).digest()).decode()}
+                for n, (p, at) in self.objects.items()]
+
+    def download(self, name, dest):
+        shutil.copy(self.objects[name][0], dest)
+
+
+def test_inbox_split_normalises_the_prefix():
+    assert inbox_mod.split("gs://b/uploads/x") == ("b", "uploads/x/")
+    with pytest.raises(ValueError):
+        inbox_mod.split("/local/path")
+
+
+def test_newest_upload_wins_across_drive_and_inbox_and_inbox_needs_no_settling(tmp_path):
+    z = zip_dir(make_lifesaver(tmp_path / "ls"), tmp_path / "up.zip")
+    drive = FakeDrive([dfile("z", "drive.zip", ROOT, mime="application/zip", at=T0)], {}, {"z": z})
+    inbox = FakeInbox({"uploads/wheatons/a.zip": (z, T0 + timedelta(hours=2)),
+                       "uploads/wheatons/notes.txt": (z, T0 + timedelta(hours=3))})
+    # two minutes after the API upload: a Drive file this fresh would wait, an inbox object doesn't
+    up = ingest.check(drive, ROOT, {}, inbox=inbox, now=T0 + timedelta(hours=2, minutes=2))
+    assert (up.source, up.label) == ("api", "api upload a.zip")
+    # a newer manual Drive upload still takes over
+    drive.files.append(dfile("z2", "manual.zip", ROOT, mime="application/zip", at=T0 + timedelta(hours=5)))
+    drive.blobs["z2"] = z
+    up = ingest.check(drive, ROOT, {}, inbox=inbox, now=T0 + timedelta(hours=6))
+    assert (up.source, up.label) == ("drive", "manual.zip")
+
+
+def test_same_bytes_via_drive_or_api_have_the_same_key(tmp_path):
+    import hashlib
+    z = zip_dir(make_lifesaver(tmp_path / "ls"), tmp_path / "up.zip")
+    [api] = inbox_mod.find_uploads(FakeInbox({"uploads/wheatons/a.zip": (z, T0)}))
+    md5 = hashlib.md5(z.read_bytes()).hexdigest()
+    drv = Upload("zip", "d", {"upload.zip": dfile("z", "d.zip", ROOT, md5=md5)})
+    assert api.key == drv.key
+
+
+def test_api_upload_publishes_end_to_end_without_drive(tmp_path, monkeypatch):
+    z = zip_dir(make_lifesaver(tmp_path / "ls", wo_count=4), tmp_path / "up.zip")
+    fake = FakeInbox({"uploads/wheatons/20261001T000000Z-abc.zip": (z, T0)})
+    monkeypatch.setenv("GCS_TOKEN", "t")
+    monkeypatch.delenv("DRIVE_TOKEN", raising=False)  # Drive isn't touched when --folder is left out
+    monkeypatch.setattr(ingest, "Inbox", lambda token, uri: fake)
+    st, cand = tmp_path / "state.json", tmp_path / "cand.json"
+    assert ingest.main(["check", "--inbox", INBOX, "--state", str(st), "--candidate", str(cand)]) == 0
+    assert ingest._load(cand)["source"] == "api"
+    rc = ingest.main(["run", "--state", str(st), "--candidate", str(cand), "--work", str(tmp_path / "work")])
+    state = ingest._load(st)
+    assert rc == 0 and state["outcome"] == "published" and state["source"] == "api"
+    assert state["metrics"]["work_orders"] == 4
+    # the next run sees the same upload as already processed
+    assert ingest.main(["check", "--inbox", INBOX, "--state", str(st), "--candidate", str(cand)]) == 0
+    assert not cand.exists()
+
+
+def test_check_needs_a_source(tmp_path):
+    with pytest.raises(SystemExit):
+        ingest.main(["check", "--state", str(tmp_path / "s"), "--candidate", str(tmp_path / "c")])
