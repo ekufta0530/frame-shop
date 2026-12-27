@@ -3,7 +3,7 @@ import type { Unit } from './format';
 export type Tier = 'cloud' | 'on-prem' | 'all';
 
 export interface StoreInfo {
-  id: string; name: string; tier: Tier; slot: number; ok: boolean; error: string | null;
+  id: string; name: string; tier: Tier; slot: number; ok: boolean; error: string | null; pending: boolean;
   data_through: string | null; outlier_label: string;
 }
 // stores: only the ones this user may see; all_stores: whether they get the overview + pooled reports (admins)
@@ -60,6 +60,7 @@ export interface Overview {
   stores: OverviewRow[]; combined: OverviewRow | null;
   stale: { id: string; name: string; data_through: string; days_behind: number }[];
   unavailable: { id: string; name: string; error: string }[];
+  pending: { id: string; name: string }[];  // on-prem stores that haven't sent their first upload
 }
 
 // ---- report builder (lsreports/semantic.py) ----

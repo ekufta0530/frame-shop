@@ -150,6 +150,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .section-label .hint { text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--muted); }
 
 .banner { padding: 9px 12px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-ink); margin: 0 0 14px; }
+.note { padding: 9px 12px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); margin: 0 0 14px; }
 .error { padding: 9px 12px; border-radius: 6px; border: 1px solid var(--bad); color: var(--bad); margin: 10px 0; }
 .loading { color: var(--muted); padding: 40px 0; text-align: center; }
 

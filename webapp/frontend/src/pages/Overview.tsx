@@ -43,6 +43,9 @@ function OverviewBody({ ov, stores }: { ov: ReturnType<typeof useApi<OverviewDat
       {o?.unavailable.map((u) => (
         <div className="banner" key={u.id}><b>{u.name}</b>: data unavailable, so it's left out of every figure below. ({u.error})</div>
       ))}
+      {o?.pending.map((u) => (
+        <div className="note" key={u.id}><b>{u.name}</b> hasn't sent its first upload yet. It joins these figures once it does.</div>
+      ))}
       {o?.stale.map((u) => (
         <div className="banner" key={u.id}><b>{u.name}</b>'s data is {u.days_behind} days older than the freshest store (through {dlong(u.data_through)}), so the combined figures stop there.</div>
       ))}

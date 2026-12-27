@@ -21,13 +21,15 @@ export default function StorePage({ stores, tab }: { stores: StoreInfo[]; tab: '
             {info.ok && info.data_through
               ? onPrem ? <>From the owner's latest upload · orders through {dlong(info.data_through)}</>
                 : <>Lifesaver Cloud · synced daily · data through {dlong(info.data_through)}</>
-              : 'Data unavailable'}
+              : info.pending ? 'Waiting for its first upload' : 'Data unavailable'}
           </div>
         </div>
         {tab === 'dashboard' && <div className="actions"><OutlierToggle labels={info.outlier_label ? [info.outlier_label] : []} /></div>}
       </div>
       <ViewTabs base={`/stores/${info.id}`} reports={`/stores/${info.id}/reports`} />
-      {!info.ok ? <div className="error">{info.name}: data unavailable — {info.error}</div>
+      {!info.ok ? info.pending
+        ? <div className="note">{info.name} hasn't sent its first upload yet. Its dashboard and reports appear here once the shop's nightly upload starts.</div>
+        : <div className="error">{info.name}: data unavailable — {info.error}</div>
         : tab === 'reports' ? <ReportBuilder storeId={info.id} />
           : <StoreBody info={info} stores={stores} />}
     </div>

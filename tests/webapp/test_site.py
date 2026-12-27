@@ -99,8 +99,24 @@ def test_one_failing_insight_does_not_blank_the_section(client):
     assert any("result" in x for x in reports)  # ...while the ones it can answer still come back
 
 
-def test_a_broken_store_is_reported_and_left_out_of_the_pool(stores, tmp_path, monkeypatch):
+def test_an_on_prem_store_without_its_first_upload_is_pending_not_broken(stores, tmp_path, monkeypatch):
     stores[1] = Store(id="mason", name="Mason", tier="on-prem", data=str(tmp_path / "missing.sqlite"))
+    monkeypatch.setattr(server, "manager", DataManager(stores, tmp_path / "cache"))
+    monkeypatch.setattr(auth, "AUTH_DISABLED", True)
+    server._cache.clear()
+    server._cache_version["v"] = None
+    c = TestClient(server.app)
+    listing = c.get("/api/stores").json()
+    assert [(s["ok"], s["pending"]) for s in listing["stores"]] == [(True, False), (False, True)]
+    o = c.get("/api/overview").json()
+    assert o["unavailable"] == [] and o["pending"] == [{"id": "mason", "name": "Mason"}]
+    assert c.get("/api/stores/all/dashboard").json()["summary"]["customers"] == 4
+
+
+def test_a_broken_store_is_reported_and_left_out_of_the_pool(stores, tmp_path, monkeypatch):
+    bad = tmp_path / "corrupt.sqlite"
+    bad.write_bytes(b"not a sqlite database" * 100)
+    stores[1] = Store(id="mason", name="Mason", tier="on-prem", data=str(bad))
     monkeypatch.setattr(server, "manager", DataManager(stores, tmp_path / "cache"))
     monkeypatch.setattr(auth, "AUTH_DISABLED", True)
     server._cache.clear()
@@ -111,6 +127,7 @@ def test_a_broken_store_is_reported_and_left_out_of_the_pool(stores, tmp_path, m
     assert c.get("/api/stores/mason/dashboard").status_code == 503
     o = c.get("/api/overview").json()
     assert [s["id"] for s in o["stores"]] == ["shop"] and o["unavailable"][0]["id"] == "mason"
+    assert o["pending"] == []
     assert c.get("/api/stores/all/dashboard").json()["summary"]["customers"] == 4
 
 

@@ -456,6 +456,7 @@ def overview(snapshot) -> dict:
                    "days_behind": (newest - s.data_through).days}
                   for s in ok if (newest - s.data_through).days > STALE_DAYS],
         "unavailable": [{"id": s.store.id, "name": s.store.name, "error": s.error}
-                        for s in snapshot.stores if not s.ok],
+                        for s in snapshot.stores if not s.ok and not s.pending],
+        "pending": [{"id": s.store.id, "name": s.store.name} for s in snapshot.stores if s.pending],
     }
 

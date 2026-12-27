@@ -41,6 +41,7 @@ from sqlite_extract.importer import import_store
 log = logging.getLogger(__name__)
 
 REFRESH_SECONDS = int(os.environ.get("REFRESH_SECONDS", "600"))
+PENDING_MSG = "waiting for its first upload"
 CACHE_DIR = Path(os.environ.get("CACHE_DIR") or Path(tempfile.gettempdir()) / "frameshop-cache")
 
 
@@ -54,6 +55,7 @@ class StoreData:
     data_through: date | None = None
     error: str | None = None
     reports_error: str | None = None
+    pending: bool = False  # an on-prem store that hasn't sent its first upload yet (error says so)
 
     @property
     def ok(self) -> bool:
@@ -164,6 +166,13 @@ class DataManager:
             before = old.get(store.id)
             try:
                 out.append(self._load_store(store, before))
+            except FileNotFoundError as e:
+                if store.on_prem:  # nothing published yet: a new store, not a broken one
+                    log.info("store %s: no data yet (%s)", store.id, e)
+                    out.append(StoreData(store=store, error=PENDING_MSG, pending=True))
+                else:
+                    log.exception("store %s: data unavailable", store.id)
+                    out.append(StoreData(store=store, error=f"{type(e).__name__}: {e}"))
             except Exception as e:
                 log.exception("store %s: data unavailable", store.id)
                 # a transient read error keeps the last good copy

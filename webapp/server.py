@@ -163,7 +163,7 @@ def stores(request: Request):
     return {
         "stores": [{
             "id": s.store.id, "name": s.store.name, "tier": s.store.tier, "slot": i,
-            "ok": s.ok, "error": s.error,
+            "ok": s.ok, "error": s.error, "pending": s.pending,
             "outlier_label": (s.store.outlier_label or "one-off outlier") if s.store.outliers else "",
             "data_through": s.data_through.isoformat() if s.data_through else None,
         } for i, s in enumerate(snap.stores) if users.can_see(user, s.store.id)],  # slot stays global: same colours for everyone
