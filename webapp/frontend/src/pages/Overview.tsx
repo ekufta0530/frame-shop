@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useApi } from '../api';
+import { UploadBanners } from './Uploads';
 import { Card, MonthlyBars, MultiLine, storeColor, useColors, type BarSeries } from '../charts';
 import { OutlierToggle, ViewTabs } from '../controls';
 import { dlong, fmtUnit, mlong, monthRange, pctTxt, rel, relCls, usd, usdFull } from '../format';
@@ -43,6 +44,7 @@ function OverviewBody({ ov, stores }: { ov: ReturnType<typeof useApi<OverviewDat
       {o?.unavailable.map((u) => (
         <div className="banner" key={u.id}><b>{u.name}</b>: data unavailable, so it's left out of every figure below. ({u.error})</div>
       ))}
+      <UploadBanners />
       {o?.pending.map((u) => (
         <div className="note" key={u.id}><b>{u.name}</b> hasn't sent its first upload yet. It joins these figures once it does.</div>
       ))}

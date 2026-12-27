@@ -9,7 +9,7 @@ it is ignored, but keep it to those files: Cloud Run caps a request at 32 MiB an
 to ~8 MB). The zip is checked here (it opens, and it has every needed table next to ``ticket.dbf``)
 and then stored as-is in the store's upload inbox, next to its published data:
 
-    gs://<bucket of the store's lifesaver.sqlite>/uploads/<store id>/<UTC time>-<sha256[:12]>.zip
+    gs://<bucket of the store's lifesaver.sqlite>/uploads/<store id>/<UTC time>-<sha256[:12]>.zip   (bucket root)
 
 Nothing is published here. The ingest job (``sqlite_extract/ingest.sh``, mason-ingest.yml) treats the
 inbox like a second Drive folder: the newest upload from either one is rebuilt, checked against the
@@ -28,6 +28,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import zipfile
 from dataclasses import dataclass
@@ -75,7 +76,12 @@ def authorize(store: Store | None, header: str | None) -> None:
 
 
 def inbox_of(store: Store) -> str:
-    """Where ``store``'s uploads go: ``uploads/<id>/`` beside its published lifesaver.sqlite."""
+    """Where ``store``'s uploads go: ``uploads/<id>/`` at the top of the bucket holding its published
+    lifesaver.sqlite (or, for a local path, beside it). Always the bucket root, wherever the store's own
+    files sit: the ingest job reads ``gs://<bucket>/uploads/<id>/`` and the site may write only there."""
+    if store.data.startswith("gs://"):
+        bucket = store.data[len("gs://"):].partition("/")[0]
+        return f"gs://{bucket}/{INBOX}/{store.id}/"
     head, _, _ = store.data.rpartition("/")
     return f"{head}/{INBOX}/{store.id}/" if head else f"{INBOX}/{store.id}/"
 
@@ -155,3 +161,134 @@ async def receive(store: Store, chunks, tmp: Path, content_length: str | None) -
     def finish() -> Stored:  # CPU (testzip) and GCS I/O: off the event loop
         return inbox.put(store, tmp, h.hexdigest(), size, check_zip(tmp))
     return await run_in_threadpool(finish)
+
+
+# --- run logs: what the POS machine's uploader did on each run, and each store's upload status ----
+#
+# After every run, success or not, upload.bat sends that run's log text to
+# POST /api/upload/<store>/log?status=ok|failed (same token). It lands next to the uploads:
+#
+#     <inbox>/logs/<UTC time>-<ok|failed>.txt
+#
+# The admin Uploads page and the dashboard banners read them back: a store is "ok" when its last run
+# succeeded and was recent, "failed" when its last run failed, "silent" when its uploader has reported
+# before but nothing arrived for SILENT_HOURS (PC off, offline, task removed), and "none" before its
+# first reported run (no uploader installed yet: no banner).
+
+LOGS = "logs"
+MAX_LOG_BYTES = 256 * 1024
+SILENT_HOURS = int(os.environ.get("UPLOAD_SILENT_HOURS", "36"))
+_LOG_NAME = re.compile(r"^(\d{8}T\d{6}Z)-(ok|failed)\.txt$")
+_ZIP_NAME = re.compile(r"^(\d{8}T\d{6}Z)-[0-9a-f]+\.zip$")
+
+
+def logs_of(store: Store) -> str:
+    return inbox_of(store) + LOGS + "/"
+
+
+def _ts(s: str) -> datetime:
+    return datetime.strptime(s, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+
+
+class Runs:
+    """Reads and writes a store's run logs, and lists its inbox (gs:// or a local directory)."""
+
+    def __init__(self):
+        self._gcs = None
+
+    def _client(self):
+        if self._gcs is None:
+            from google.cloud import storage  # only needed in the cloud
+            self._gcs = storage.Client()
+        return self._gcs
+
+    def _names(self, prefix: str) -> list[str]:
+        """Object names directly under ``prefix`` (not in sub-folders), without the prefix."""
+        if prefix.startswith("gs://"):
+            bucket, _, key = prefix[len("gs://"):].partition("/")
+            blobs = self._client().list_blobs(bucket, prefix=key, delimiter="/")
+            return [b.name[len(key):] for b in blobs]
+        p = Path(prefix)
+        return [f.name for f in p.iterdir() if f.is_file()] if p.is_dir() else []
+
+    def put(self, store: Store, text: bytes, status: str, now: datetime | None = None) -> str:
+        name = f"{(now or datetime.now(timezone.utc)):%Y%m%dT%H%M%SZ}-{status}.txt"
+        dest = logs_of(store) + name
+        if dest.startswith("gs://"):
+            bucket, _, key = dest[len("gs://"):].partition("/")
+            blob = self._client().bucket(bucket).blob(key)
+            try:  # create only; a second log in the same second (a rerun) is simply dropped
+                blob.upload_from_string(text, content_type="text/plain; charset=utf-8", if_generation_match=0)
+            except Exception as e:  # PreconditionFailed lives in google.api_core
+                if "412" not in str(e) and "Precondition" not in type(e).__name__:
+                    raise
+        else:
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            if not Path(dest).exists():
+                Path(dest).write_bytes(text)
+        log.info("run log for %s: %s (%s)", store.id, dest, status)
+        return name
+
+    def read(self, store: Store, name: str) -> str:
+        if not _LOG_NAME.match(name):
+            raise UploadError(404, "No such log")
+        src = logs_of(store) + name
+        try:
+            if src.startswith("gs://"):
+                bucket, _, key = src[len("gs://"):].partition("/")
+                raw = self._client().bucket(bucket).blob(key).download_as_bytes()
+            else:
+                raw = Path(src).read_bytes()
+        except Exception as e:
+            if "404" in str(e) or isinstance(e, FileNotFoundError):
+                raise UploadError(404, "No such log") from e
+            raise
+        return raw.decode("utf-8", errors="replace")
+
+    def status(self, store: Store, now: datetime | None = None, limit: int = 30) -> dict:
+        now = now or datetime.now(timezone.utc)
+        runs = sorted(((m[1], m[2]) for n in self._names(logs_of(store)) if (m := _LOG_NAME.match(n))),
+                      reverse=True)
+        zips = sorted((m[1] for n in self._names(inbox_of(store)) if (m := _ZIP_NAME.match(n))), reverse=True)
+        last_ok = next((t for t, s in runs if s == "ok"), None)
+        last_upload = zips[0] if zips else None
+        iso = lambda t: _ts(t).isoformat() if t else None  # noqa: E731
+        out = {"id": store.id, "name": store.name, "runs": [
+            {"name": f"{t}-{s}.txt", "time": iso(t), "status": s} for t, s in runs[:limit]],
+            "last_run": iso(runs[0][0]) if runs else None, "last_ok": iso(last_ok),
+            "last_upload": iso(last_upload), "message": None}
+        if not runs:
+            out["state"] = "none"
+            return out
+        newest = max(_ts(runs[0][0]), _ts(last_upload) if last_upload else _ts(runs[0][0]))
+        hours = (now - newest).total_seconds() / 3600
+        if runs[0][1] == "failed":
+            out["state"] = "failed"
+            try:
+                text = self.read(store, out["runs"][0]["name"])
+                out["message"] = next((ln.split("FAILED:", 1)[1].strip() for ln in reversed(text.splitlines())
+                                       if "FAILED:" in ln), None)
+            except Exception:
+                log.exception("store %s: could not read its last run log", store.id)
+        elif hours > SILENT_HOURS:
+            out["state"] = "silent"
+            out["message"] = f"nothing from the shop's uploader for {hours / 24:.1f} days"
+        else:
+            out["state"] = "ok"
+        return out
+
+
+runs = Runs()
+
+
+async def receive_log(store: Store, chunks, status: str) -> str:
+    if status not in ("ok", "failed"):
+        raise UploadError(400, "status must be ok or failed")
+    body = bytearray()
+    async for chunk in chunks:
+        body += chunk
+        if len(body) > MAX_LOG_BYTES:
+            body = body[-MAX_LOG_BYTES:]  # keep the end: that's where the outcome is
+    if not body:
+        raise UploadError(400, "empty body: send the run's log text")
+    return await run_in_threadpool(runs.put, store, bytes(body), status)

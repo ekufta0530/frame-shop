@@ -12,6 +12,7 @@ Pages (client-side routes, all served index.html):
     /mcp/<token>            the MCP server for Claude (webapp/mcp_server.py; its own token, not the login)
     POST /api/upload/<id>   an on-prem store's POS machine sends its LifeSaver data (webapp/upload.py;
                             a per-store token, not the login)
+    POST /api/upload/<id>/log   ...and, after every run, that run's log (same token)
 
 Data comes from ``webapp.data.manager`` (see there); payloads are cached until any store's data
 changes. Who sees what is users.py's call: every /api/stores/<id>/... route checks it (see _visible),
@@ -24,6 +25,7 @@ import contextlib
 import logging
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -269,6 +271,60 @@ async def upload_data(store_id: str, request: Request):
     except upload.UploadError as e:
         return JSONResponse({"detail": e.detail}, status_code=e.status)
     return stored.as_json(store)
+
+
+@app.post("/api/upload/{store_id}/log", status_code=201)
+async def upload_log(store_id: str, request: Request, status: str = ""):
+    """The uploader's log for one run, sent after every run (upload.py, "run logs")."""
+    store = next((s.store for s in manager.snapshot().stores if s.store.id == store_id), None)
+    try:
+        upload.authorize(store, request.headers.get("authorization"))
+        name = await upload.receive_log(store, request.stream(), status)
+    except upload.UploadError as e:
+        return JSONResponse({"detail": e.detail}, status_code=e.status)
+    _upload_status.clear()
+    return {"store": store.id, "log": name}
+
+
+# Upload status per on-prem store, for the admin Uploads page and the dashboard banners. Listing GCS on
+# every page view would be slow, so it's kept for a minute (and dropped when a new run log arrives).
+_upload_status: dict = {}
+UPLOAD_STATUS_SECONDS = 60
+
+
+def _upload_statuses() -> list[dict]:
+    hit = _upload_status.get("v")
+    if hit and time.monotonic() - hit[0] < UPLOAD_STATUS_SECONDS:
+        return hit[1]
+    out = []
+    for s in manager.snapshot().stores:
+        if not s.store.on_prem:
+            continue
+        try:
+            out.append(upload.runs.status(s.store))
+        except Exception as e:
+            log.exception("upload status for %s", s.store.id)
+            out.append({"id": s.store.id, "name": s.store.name, "state": "unknown", "runs": [],
+                        "last_run": None, "last_ok": None, "last_upload": None,
+                        "message": f"couldn't read its upload logs ({type(e).__name__})"})
+    _upload_status["v"] = (time.monotonic(), out)
+    return out
+
+
+@app.get("/api/uploads", dependencies=[Depends(_admin)])
+def uploads():
+    return {"stores": _upload_statuses(), "silent_hours": upload.SILENT_HOURS}
+
+
+@app.get("/api/uploads/{store_id}/logs/{name}", dependencies=[Depends(_admin)])
+def upload_log_text(store_id: str, name: str):
+    sd = next((s for s in manager.snapshot().stores if s.store.id == store_id and s.store.on_prem), None)
+    if sd is None:
+        raise HTTPException(404, f"No on-prem store {store_id!r}")
+    try:
+        return {"name": name, "text": upload.runs.read(sd.store, name)}
+    except upload.UploadError as e:
+        raise HTTPException(e.status, e.detail) from e
 
 
 # --- frontend -----------------------------------------------------------------------

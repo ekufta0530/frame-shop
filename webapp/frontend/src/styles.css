@@ -340,3 +340,19 @@ details.schema .cols button { border: 0; background: var(--surface-2); border-ra
   .viewtabs a .cap { display: none; }
   .page-head .actions { margin-left: 0; }
 }
+
+/* ---- uploads (admin) ---- */
+.dot.upload-ok { background: var(--good); }
+.dot.upload-failed { background: var(--bad); }
+.dot.upload-silent { background: #d4a017; }
+.dot.upload-none, .dot.upload-unknown { background: var(--muted); opacity: .5; }
+.upload-logs { display: grid; grid-template-columns: minmax(180px, 230px) 1fr; gap: 12px; align-items: start; }
+.run-list { list-style: none; margin: 0; padding: 0; max-height: 480px; overflow-y: auto; }
+.run-list button { display: flex; align-items: center; gap: 7px; width: 100%; text-align: left; padding: 5px 8px;
+  border: 0; border-radius: 5px; background: none; color: var(--ink); font: inherit; font-size: 12.5px; cursor: pointer; }
+.run-list button:hover { background: var(--surface); }
+.run-list button.active { background: var(--accent-wash); }
+.run-log pre { margin: 0; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 480px; overflow-y: auto; }
+.nav-uploads { display: inline-flex; align-items: center; gap: 6px; }
+@media (max-width: 720px) { .upload-logs { grid-template-columns: 1fr; } }

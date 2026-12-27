@@ -6,8 +6,9 @@ import { dlong, dimText, fmtValue } from '../format';
 import type { Dashboard, Insight, Insights, StoreInfo } from '../types';
 import ReportBuilder from './ReportBuilder';
 import StoreDashboard from './StoreDashboard';
+import { UploadBanners } from './Uploads';
 
-export default function StorePage({ stores, tab }: { stores: StoreInfo[]; tab: 'dashboard' | 'reports' }) {
+export default function StorePage({ stores, tab, admin = false }: { stores: StoreInfo[]; tab: 'dashboard' | 'reports'; admin?: boolean }) {
   const { storeId } = useParams();
   const info = stores.find((s) => s.id === storeId);
   if (!info) return <div className="page"><div className="error">No store “{storeId}”.</div></div>;
@@ -27,6 +28,7 @@ export default function StorePage({ stores, tab }: { stores: StoreInfo[]; tab: '
         {tab === 'dashboard' && <div className="actions"><OutlierToggle labels={info.outlier_label ? [info.outlier_label] : []} /></div>}
       </div>
       <ViewTabs base={`/stores/${info.id}`} reports={`/stores/${info.id}/reports`} />
+      {admin && onPrem && <UploadBanners storeId={info.id} />}
       {!info.ok ? info.pending
         ? <div className="note">{info.name} hasn't sent its first upload yet. Its dashboard and reports appear here once the shop's nightly upload starts.</div>
         : <div className="error">{info.name}: data unavailable — {info.error}</div>

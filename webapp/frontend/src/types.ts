@@ -96,3 +96,12 @@ export interface Insights {
 }
 
 export interface ConnectInfo { enabled: boolean; url: string | null }
+
+// Admin Uploads page: each on-prem store's nightly uploader, from the run logs it sends (webapp/upload.py)
+export type UploadState = 'ok' | 'failed' | 'silent' | 'none' | 'unknown';
+export interface UploadRun { name: string; time: string; status: 'ok' | 'failed' }
+export interface UploadStatus {
+  id: string; name: string; state: UploadState; message: string | null;
+  last_run: string | null; last_ok: string | null; last_upload: string | null; runs: UploadRun[];
+}
+export interface UploadsResponse { stores: UploadStatus[]; silent_hours: number }

@@ -4,12 +4,13 @@ import { BrowserRouter, Link, NavLink, Navigate, Route, Routes } from 'react-rou
 import { api, storage, useApi } from './api';
 import { THEME_EVENT, storeColor, useColors } from './charts';
 import ErrorBoundary from './ErrorBoundary';
-import type { StoresResponse } from './types';
+import type { StoresResponse, UploadState, UploadsResponse } from './types';
 import './styles.css';
 
 const Login = lazy(() => import('./pages/Login'));
 const Overview = lazy(() => import('./pages/Overview'));
 const Connect = lazy(() => import('./pages/Connect'));
+const Uploads = lazy(() => import('./pages/Uploads'));
 const StorePage = lazy(() => import('./pages/StorePage'));
 const loading = <div className="page"><div className="loading">Loading…</div></div>;
 
@@ -39,6 +40,15 @@ function UserMenu() {
   );
 }
 
+/** Admin toolbar link to the Uploads page; its dot is the worst state across the on-prem stores. */
+function UploadsLink() {
+  const u = useApi<UploadsResponse>('/api/uploads');
+  const order: UploadState[] = ['failed', 'silent', 'unknown', 'ok', 'none'];
+  const states = (u.data?.stores ?? []).map((s) => s.state);
+  const worst = order.find((x) => states.includes(x)) ?? 'none';
+  return <NavLink to="/uploads" className="nav-uploads"><span className={`dot upload-${worst}`} />Uploads</NavLink>;
+}
+
 function App() {
   const c = useColors();
   const st = useApi<StoresResponse>('/api/stores');
@@ -60,6 +70,7 @@ function App() {
               <span className="dot" style={{ background: storeColor(c, s.slot), opacity: s.ok ? 1 : 0.35 }} />{s.name}
             </NavLink>
           ))}
+          {all && <UploadsLink />}
         </nav>
         <div className="spacer" />
         <div className="top-right">
@@ -73,8 +84,10 @@ function App() {
           <Route path="/" element={overview('dashboard')} />
           <Route path="/reports" element={overview('reports')} />
           <Route path="/connect" element={all ? <Connect /> : <Navigate to={home} replace />} />
-          <Route path="/stores/:storeId" element={<StorePage stores={stores} tab="dashboard" />} />
-          <Route path="/stores/:storeId/reports" element={<StorePage stores={stores} tab="reports" />} />
+          <Route path="/uploads" element={all ? <Uploads /> : <Navigate to={home} replace />} />
+          <Route path="/uploads/:storeId" element={all ? <Uploads /> : <Navigate to={home} replace />} />
+          <Route path="/stores/:storeId" element={<StorePage stores={stores} tab="dashboard" admin={all} />} />
+          <Route path="/stores/:storeId/reports" element={<StorePage stores={stores} tab="reports" admin={all} />} />
           <Route path="*" element={<div className="page"><div className="error">Page not found. <Link to={home}>Back to the start</Link></div></div>} />
         </Routes></Suspense></ErrorBoundary>
       )}
