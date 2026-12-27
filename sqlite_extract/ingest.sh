@@ -9,12 +9,14 @@
 #
 # Without DRIVE_FOLDER_ID only the inbox is checked. INBOX=off skips the inbox.
 #
-# GCS layout (gs://$DATA_BUCKET):
-#   lifesaver.sqlite            live DB
-#   archive/lifesaver-<ts>.sqlite   the live DB each publish replaced
-#   raw/<ts>/*.dbf              the source tables each publish was built from
-#   ingest/state.json           last upload processed + outcome
-#   uploads/<store>/*.zip       the inbox: API uploads, written by the website
+# STORE_ID picks the on-prem store (default wheatons). Its live DB is its `data` in stores.toml
+# (override with LIVE); everything else sits next to it, in BASE:
+#   $BASE/lifesaver.sqlite              live DB
+#   $BASE/archive/lifesaver-<ts>.sqlite the live DB each publish replaced
+#   $BASE/raw/<ts>/*.dbf                the source tables each publish was built from
+#   $BASE/ingest/state.json             last upload processed + outcome
+#   gs://$DATA_BUCKET/uploads/<store>/  the inbox: API uploads, written by the website
+# Wheaton's BASE is the bucket root; newer stores use gs://$DATA_BUCKET/stores/<id>.
 #
 # Sets published=true|false in $GITHUB_OUTPUT. Exits non-zero when an upload
 # is rejected (once per upload -- state.json remembers it).
@@ -36,8 +38,19 @@ if [ "$INBOX" != off ]; then
   SOURCE_ARGS+=(--inbox "$INBOX")
 fi
 [ ${#SOURCE_ARGS[@]} -gt 0 ] || { echo "nothing to check: set DRIVE_FOLDER_ID and/or leave INBOX on" >&2; exit 1; }
-LIVE="gs://$DATA_BUCKET/lifesaver.sqlite"
-STATE="gs://$DATA_BUCKET/ingest/state.json"
+if [ -z "${LIVE:-}" ]; then
+  LIVE="$(STORE_ID="$STORE_ID" python -c '
+import os, sys
+from core.stores import load_stores
+sid = os.environ["STORE_ID"]
+s = next((s for s in load_stores() if s.id == sid), None)
+if not s or not s.on_prem or not s.data.startswith("gs://"):
+    sys.exit(f"{sid!r} is not an on-prem store with gs:// data in stores.toml")
+print(s.data)
+')"
+fi
+BASE="${LIVE%/*}"
+STATE="$BASE/ingest/state.json"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 FORCE_ARG=()
@@ -48,7 +61,7 @@ if ! gcloud storage cp "$STATE" "$WORK/state.json" 2>/dev/null; then
   echo "{}" > "$WORK/state.json"
 fi
 
-echo "==> look for a new upload (Drive folder: ${DRIVE_FOLDER_ID:-none}; inbox: $INBOX)"
+echo "==> $STORE_ID: look for a new upload (Drive folder: ${DRIVE_FOLDER_ID:-none}; inbox: $INBOX)"
 python -m sqlite_extract.ingest check "${SOURCE_ARGS[@]}" \
   --state "$WORK/state.json" --candidate "$WORK/candidate.json" ${FORCE_ARG[@]+"${FORCE_ARG[@]}"}
 if [ ! -f "$WORK/candidate.json" ]; then
@@ -68,9 +81,9 @@ python -m sqlite_extract.ingest run --candidate "$WORK/candidate.json" \
 if [ "$rc" -eq 0 ] && [ -f "$WORK/out/lifesaver.sqlite" ]; then
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   echo "==> publish to $LIVE"
-  gcloud storage cp "$WORK/out/raw/*" "gs://$DATA_BUCKET/raw/$ts/"
+  gcloud storage cp "$WORK/out/raw/*" "$BASE/raw/$ts/"
   if [ ${#CURRENT_ARG[@]} -gt 0 ]; then
-    gcloud storage cp "$LIVE" "gs://$DATA_BUCKET/archive/lifesaver-$ts.sqlite"
+    gcloud storage cp "$LIVE" "$BASE/archive/lifesaver-$ts.sqlite"
   fi
   gcloud storage cp "$WORK/out/lifesaver.sqlite" "$LIVE"
   published=true

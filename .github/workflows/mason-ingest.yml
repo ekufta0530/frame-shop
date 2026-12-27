@@ -1,9 +1,10 @@
-name: mason data from drive
+name: on-prem store data
 
-# Every 6 hours: if there's a new LifeSaver upload -- dropped into the shared Drive
-# folder by the owner (zip or folder), or sent by the POS machine to the website's
-# POST /api/upload/wheatons (gs://.../uploads/wheatons/) -- rebuild lifesaver.sqlite from it, check
-# it isn't older/smaller than the live one, and publish it. The website
+# Every 6 hours, for each on-prem store in stores.toml: if there's a new LifeSaver upload -- sent
+# by the store's POS machine to the website's POST /api/upload/<store> (gs://.../uploads/<store>/)
+# or, for Wheaton's only, dropped into the shared Drive folder by the owner (zip or folder) --
+# rebuild that store's lifesaver.sqlite from it, check it isn't older/smaller than the live one,
+# and publish it to the store's `data` location. The website
 # picks the new file up within ten minutes. A run with nothing new takes a few Drive API calls and exits.
 #
 # Same WIF identity as publish.yml (gha-deployer). One-time setup -- Drive API,
@@ -15,20 +16,51 @@ on:
     - cron: "41 */6 * * *"
   workflow_dispatch:
     inputs:
+      store:
+        description: "Only this store id (blank = every on-prem store)"
+        type: string
+        default: ""
       force:
         description: "Reprocess the newest upload and publish it even if the checks fail"
         type: boolean
         default: false
 
-concurrency: mason-ingest
-
 env:
   DATA_BUCKET: frame-shop-511616-lifesaver-data
 
 jobs:
-  ingest:
-    # Drive is checked only while the MASON_DRIVE_FOLDER_ID variable is set; the API inbox always
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - id: m
+        env:
+          ONLY: ${{ inputs.store }}
+        run: |
+          python -m core.stores --tier on-prem --matrix > matrix.json
+          python - <<'EOF'
+          import json, os
+          m = json.load(open("matrix.json"))
+          if os.environ.get("ONLY"):
+              m["include"] = [s for s in m["include"] if s["id"] == os.environ["ONLY"]]
+              assert m["include"], "no on-prem store with that id in stores.toml"
+          json.dump(m, open("matrix.json", "w"))
+          EOF
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+
+  ingest:
+    needs: plan
+    # The API inbox is always checked; Drive only for Wheaton's, while MASON_DRIVE_FOLDER_ID is set
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false   # one store's bad upload must not stop the others
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    concurrency: ingest-${{ matrix.id }}
     permissions:
       contents: read
       id-token: write
@@ -51,9 +83,11 @@ jobs:
           project_id: frame-shop-511616
 
       - id: ingest
-        name: Pull new upload (Drive or API inbox) -> lifesaver.sqlite
+        name: ${{ matrix.name }} - pull new upload (API inbox or Drive) -> lifesaver.sqlite
         env:
-          DRIVE_FOLDER_ID: ${{ vars.MASON_DRIVE_FOLDER_ID }}
+          STORE_ID: ${{ matrix.id }}
+          LIVE: ${{ matrix.data }}
+          DRIVE_FOLDER_ID: ${{ matrix.id == 'wheatons' && vars.MASON_DRIVE_FOLDER_ID || '' }}
           DRIVE_TOKEN: ${{ steps.auth.outputs.access_token }}
           FORCE: ${{ inputs.force || false }}
         run: bash sqlite_extract/ingest.sh

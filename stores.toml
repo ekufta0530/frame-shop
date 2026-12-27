@@ -15,6 +15,12 @@
 #      then run the "refresh store data" workflow once with backfill ticked
 #      (cloud/DEPLOY.md §2 has the details).
 #
+# ADDING AN ON-PREM STORE:
+#   1. add a [[store]] block with tier = "on-prem" and
+#      data = "gs://frame-shop-511616-lifesaver-data/stores/<id>/lifesaver.sqlite"
+#   2. webapp/upload_token.sh <id>   -- the token for its POS machine's uploader
+#   The ingest workflow (mason-ingest.yml) picks the store up from this file.
+#
 # Optional per-store keys (all have sensible defaults):
 #   data        -- where the store's data lives (gs:// or a local path). Defaults:
 #                  cloud    gs://frame-shop-511616-kpi-warehouse/stores/<id>/warehouse.db
@@ -68,4 +74,16 @@ notes = [
   "LifeSaver history starts June 2015. Customers who shopped before then look new in 2015–16, so cohort charts start mid-2017 and trailing-12 charts mid-2016.",
   "Customers are LifeSaver customer numbers, so the same person is matched across years without relying on how their name was typed.",
   "Figures come from the owner's latest upload of the LifeSaver database, not a daily feed: the newest order date in that copy is treated as today.",
+]
+
+[[store]]
+id = "traverse-city"
+name = "Traverse City"
+tier = "on-prem"
+# Everything for this store lives under stores/<id>/ in the data bucket (ingest state, raw/, archive/).
+# Wheaton's predates that layout and keeps the bucket root.
+data = "gs://frame-shop-511616-lifesaver-data/stores/traverse-city/lifesaver.sqlite"
+notes = [
+  "Customers are LifeSaver customer numbers, so the same person is matched across years without relying on how their name was typed.",
+  "Figures come from the store's latest upload of the LifeSaver database, not a daily feed: the newest order date in that copy is treated as today.",
 ]
