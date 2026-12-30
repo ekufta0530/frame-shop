@@ -16,6 +16,8 @@ raw files (warehouse_raw/*.csv.gz)   every pull, verbatim, immutable — the bac
   -> customers / customer_aliases    resolved identities (exact + normalized match)
   -> visits / customer_lifecycle     "a purchase == a customer on a date"
   -> kpi_monthly                     one row per (metric, month, calc_version)
+
+cost_invoices / work_order_costs     cost of goods per work order (+ _components), see below
 ```
 
 Everything in `identity.py` here and `core/visits.py`, `core/kpis.py` is a pure
@@ -36,12 +38,38 @@ python -m cloud.warehouse.job snapshot --all          # (re)compute every KPI mo
 python -m cloud.warehouse.job snapshot --month 2026-08
 python -m cloud.warehouse.job kpis --metric first_to_second_rate
 python -m cloud.warehouse.job review                  # aliases flagged for a human (none yet)
+python -m cloud.warehouse.job costs                   # cost of goods for new / edited invoices
+python -m cloud.warehouse.job costs --status          # what has been captured
 ```
 
-`backfill` and `sync` hit lsscloud.com and hold the single shared LifeSaver
+`backfill`, `sync` and `costs` hit lsscloud.com and hold the single shared LifeSaver
 session — do not run them while the MCP server might also be pulling.
 
 Config is env vars (see `../../.env.example`), all optional.
+
+## Cost of goods (`costs`)
+
+Lifesaver Cloud keeps no cost on a saved order and has no cost report. The order screen gets
+cost from its pricing engine (`/Ticket/UpdateTicket/`, price-only, never saves), and so does
+`cloud/lifesaver/cogs.py`: per invoice it looks up the internal id, fetches the work orders and
+prices each one, giving cost and retail per component (moulding, mat, glazing, mounting, ...).
+
+The engine prices against the catalog **as it is today**, so:
+
+- An invoice is priced once and its cost frozen. The nightly run (refresh.yml) prices invoices
+  new in `line_items`; one whose line items changed is looked up again and re-priced only if
+  Lifesaver's revision number moved. The first run is the backfill.
+- `pricing_matches` = the engine's subtotal equals the one saved on the order: catalog unchanged
+  since the sale, cost exact. True for orders captured within days of the sale.
+- Older orders price higher than they sold for. `est_cost_at_sale` scales today's cost by
+  saved/priced (assumes a steady markup).
+- `complete = 0`: some items have left the vendor catalog (`missing`), so their cost is unknown and
+  `cost` is partial; `est_cost_at_sale` is NULL. Common in the store's first months.
+- **COGS = `material_cost`** (moulding, mat, fillet, fabric). Those come back with the vendor
+  cost. Glazing, mounting and services (foam, spacers, labor, ...) come back with "cost" equal to
+  their undiscounted price -- the store keeps no cost for them -- so they are in `cost` but not in
+  `material_cost`. Each component's `kind` says which it is. Same limit as the on-prem data.
+- Lines that are not framing orders (art, ready-made, gift cards) are not priced.
 
 ## First run
 

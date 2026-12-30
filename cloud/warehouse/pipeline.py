@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from collections.abc import Callable
 from datetime import date, timedelta
 
@@ -190,6 +191,81 @@ def backfill(
     rebuild_visits(wh, settings)
     snapshot_history(wh, settings, today=today)
     return results
+
+
+# --- cost of goods --------------------------------------------------------
+
+@dataclass
+class CostRun:
+    priced: int = 0          # invoices priced (new, retried or revised)
+    unchanged: int = 0       # re-checked, same revision: costs stay frozen
+    not_found: int = 0
+    errors: int = 0
+    work_orders: int = 0
+    stopped_early: bool = False
+
+
+def sync_costs(
+    wh: CloudWarehouse,
+    client: LifesaverClient,
+    settings: WarehouseSettings,
+    *,
+    limit: int | None = None,
+    max_seconds: float | None = None,
+    delay: float = 0.3,
+    on_invoice: Callable[[int, str], None] | None = None,
+) -> CostRun:
+    """Capture cost of goods for invoices that need it (see cloud/lifesaver/cogs.py).
+
+    New invoices (and earlier failures) are priced. Invoices whose line_items changed since
+    they were priced are looked up again and re-priced only if Lifesaver's revision number moved;
+    otherwise their costs stay frozen at the price first captured. The first run is the backfill.
+    Progress is committed per invoice, so a run stopped by ``limit``/``max_seconds`` resumes
+    where it left off the next time.
+    """
+    from cloud.lifesaver.cogs import CogsError, CogsPuller
+
+    puller = CogsPuller(client)
+    exclude = settings.excluded_invoices
+    todo: list[tuple[int, int | None, bool]] = [(n, None, False) for n in wh.invoices_to_cost(exclude)]
+    todo += [(n, rev, True) for n, rev in wh.invoices_changed_since_costed(exclude).items()]
+    if limit is not None:
+        todo = todo[:limit]
+    run, started = CostRun(), time.monotonic()
+    for num, known_rev, recheck in todo:
+        if max_seconds is not None and time.monotonic() - started > max_seconds:
+            run.stopped_early = True
+            break
+        try:
+            row = puller.lookup(num)
+            if recheck and row is not None and row.get("RevisionNumber") == known_rev:
+                wh.mark_invoice_checked(num, bool(row.get("IsVoided")))
+                run.unchanged += 1
+                outcome = "unchanged"
+            else:
+                costs = puller.invoice_costs(num, row) if row is not None else []
+                wh.save_invoice_costs(num, row, costs)
+                run.work_orders += len(costs)
+                if row is None:
+                    run.not_found += 1
+                    outcome = "not found"
+                elif any(wo.error for wo in costs):
+                    run.errors += 1
+                    outcome = "error"
+                else:
+                    run.priced += 1
+                    outcome = f"{len(costs)} work order(s), cost {sum(wo.cost for wo in costs):.2f}"
+        except CogsError as e:
+            if not recheck:  # a failed re-check keeps the frozen costs and is retried next run
+                wh.save_invoice_costs(num, None, [], error=str(e))
+            run.errors += 1
+            outcome = f"error: {e}"
+        if on_invoice:
+            on_invoice(num, outcome)
+        time.sleep(delay)
+    wh.retag_glazing()
+    log.info("costs: %s", run)
+    return run
 
 
 # --- status -------------------------------------------------------------

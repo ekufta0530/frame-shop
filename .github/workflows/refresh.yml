@@ -122,6 +122,13 @@ jobs:
           python -m cloud.warehouse.job sync
           python -m cloud.warehouse.job status
 
+      # Cost of goods for invoices not yet priced (or edited since): see cloud/lifesaver/cogs.py.
+      # Costs are frozen once captured. Capped so a slow night can't hold the job; the rest
+      # carries over to the next run. A failure here must not lose the sync above.
+      - name: Capture cost of goods
+        continue-on-error: true
+        run: python -m cloud.warehouse.job costs --max-minutes 30
+
       - name: Recompute closed months
         if: inputs.refreeze
         run: python -m cloud.warehouse.job snapshot --all --refreeze

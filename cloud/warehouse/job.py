@@ -9,6 +9,7 @@
     python -m cloud.warehouse.job snapshot --all --refreeze # ...closed months too (data corrected)
     python -m cloud.warehouse.job kpis --metric first_to_second_rate
     python -m cloud.warehouse.job review                    # aliases flagged for a human
+    python -m cloud.warehouse.job costs                     # cost of goods for new/changed invoices
 
 The steps that hit lsscloud.com (``backfill``, ``sync``) hold the single shared
 LifeSaver session; do not run them while the MCP server might also be pulling.
@@ -86,6 +87,25 @@ def cmd_sync(args, wh, settings) -> int:
     return 0
 
 
+def cmd_costs(args, wh, settings) -> int:
+    if args.status:
+        _print(wh.cost_status())
+        return 0
+    client = _client()
+    try:
+        run = pipeline.sync_costs(
+            wh, client, settings, limit=args.limit, max_seconds=args.max_minutes * 60 if args.max_minutes else None,
+            on_invoice=lambda n, outcome: print(f"  invoice {n}: {outcome}", file=sys.stderr),
+        )
+    finally:
+        client.logout()
+    print(f"costs: {run.priced} priced, {run.unchanged} unchanged, {run.not_found} not found, "
+          f"{run.errors} errors, {run.work_orders} work orders"
+          + (" (stopped at the time limit; the next run continues)" if run.stopped_early else ""))
+    _print(wh.cost_status())
+    return 0
+
+
 def cmd_resolve(args, wh, settings) -> int:
     result, linked = pipeline.resolve_identities(wh, settings)
     print(
@@ -143,6 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("sync", help="routine trailing-window pull + refresh").set_defaults(
         func=cmd_sync
     )
+    co = sub.add_parser("costs", help="cost of goods for new / revised invoices (first run = backfill)")
+    co.add_argument("--limit", type=int, help="at most this many invoices")
+    co.add_argument("--max-minutes", type=float, help="stop after this long; the next run resumes")
+    co.add_argument("--status", action="store_true", help="only print what has been captured")
+    co.set_defaults(func=cmd_costs)
     sub.add_parser("resolve").set_defaults(func=cmd_resolve)
     sub.add_parser("rebuild").set_defaults(func=cmd_rebuild)
 

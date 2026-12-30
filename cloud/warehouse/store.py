@@ -105,6 +105,53 @@ CREATE TABLE IF NOT EXISTS customer_aliases (
 );
 CREATE INDEX IF NOT EXISTS ix_aliases_customer_id ON customer_aliases(customer_id);
 
+-- Cost of goods (cloud/lifesaver/cogs.py). Lifesaver Cloud stores no cost, so each work order is
+-- priced by the ticket's pricing engine against the catalog as it stands when we ask. An invoice
+-- is priced once and then frozen; it is priced again only when Lifesaver's revision number moves.
+CREATE TABLE IF NOT EXISTS cost_invoices (
+    invoice_number  INTEGER PRIMARY KEY,
+    invoice_id      INTEGER,              -- Lifesaver's internal id
+    revision_number INTEGER,
+    voided          INTEGER NOT NULL DEFAULT 0,
+    work_orders     INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL,        -- ok | error | not_found
+    error           TEXT,
+    priced_at       TEXT,                 -- when its costs were last captured
+    checked_at      TEXT NOT NULL         -- when we last looked at it
+);
+
+CREATE TABLE IF NOT EXISTS work_order_costs (
+    invoice_number    INTEGER NOT NULL,
+    line_item_number  INTEGER NOT NULL,   -- the line on the invoice
+    work_order_number INTEGER,            -- = line_items.work_order_id
+    description       TEXT,
+    voided            INTEGER NOT NULL DEFAULT 0,
+    saved_subtotal    REAL,               -- after discount, before tax, as saved on the order
+    priced_subtotal   REAL,               -- what the pricing engine charged when we asked
+    pricing_matches   INTEGER NOT NULL,   -- 1: catalog unchanged since the sale, cost is exact
+    material_cost     REAL NOT NULL,      -- moulding + mat + fillet + fabric: the real cost (COGS)
+    cost              REAL NOT NULL,      -- all components; glazing/services "cost" = their price
+    complete          INTEGER NOT NULL,   -- 0: some items have left the catalog (see missing)
+    missing           TEXT,               -- comma-separated items that could not be priced
+    est_material_cost_at_sale REAL,       -- material_cost scaled by saved/priced; NULL when incomplete
+    est_cost_at_sale  REAL,               -- cost scaled the same way
+    error             TEXT,
+    priced_at         TEXT NOT NULL,
+    PRIMARY KEY (invoice_number, line_item_number)
+);
+CREATE INDEX IF NOT EXISTS ix_wo_costs_wo ON work_order_costs(work_order_number);
+
+CREATE TABLE IF NOT EXISTS work_order_cost_components (
+    invoice_number   INTEGER NOT NULL,
+    line_item_number INTEGER NOT NULL,
+    seq              INTEGER NOT NULL,
+    name             TEXT,
+    kind             TEXT,                -- moulding | mat | fillet | fabric | glazing | other
+    cost             REAL,                -- real cost for moulding/mat/fillet/fabric only
+    retail           REAL,                -- after the order's discount
+    PRIMARY KEY (invoice_number, line_item_number, seq)
+);
+
 """
 
 _LINE_ITEM_COLS = (
@@ -321,6 +368,104 @@ class CloudWarehouse(Warehouse):
             "FROM customer_aliases WHERE needs_review = 1 ORDER BY customer_raw"
         ).fetchall()
         return [dict(r) for r in rows]
+
+    # --- cost of goods --------------------------------------------------
+
+    def invoices_to_cost(self, exclude: frozenset[int] = frozenset()) -> list[int]:
+        """Invoices seen in line_items that were never priced, or whose last attempt failed."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT li.invoice_number FROM line_items li "
+            "LEFT JOIN cost_invoices ci ON ci.invoice_number = li.invoice_number "
+            "WHERE li.invoice_number IS NOT NULL AND (ci.invoice_number IS NULL OR ci.status = 'error') "
+            "ORDER BY li.invoice_number"
+        ).fetchall()
+        return [r[0] for r in rows if r[0] not in exclude]
+
+    def invoices_changed_since_costed(self, exclude: frozenset[int] = frozenset()) -> dict[int, int | None]:
+        """Priced invoices whose line_items changed after we last checked them -> stored revision."""
+        rows = self._conn.execute(
+            "SELECT ci.invoice_number, ci.revision_number FROM cost_invoices ci "
+            "JOIN line_items li ON li.invoice_number = ci.invoice_number "
+            "WHERE ci.status = 'ok' GROUP BY ci.invoice_number "
+            "HAVING MAX(li.last_changed_at) > ci.checked_at"
+        ).fetchall()
+        return {r[0]: r[1] for r in rows if r[0] not in exclude}
+
+    def save_invoice_costs(self, invoice_number: int, row: dict | None, costs: list,
+                           error: str | None = None) -> None:
+        """Replace one invoice's costs. ``row`` is the lookup row (None: no such invoice)."""
+        now = _now()
+        c = self._conn
+        c.execute("DELETE FROM work_order_costs WHERE invoice_number = ?", (invoice_number,))
+        c.execute("DELETE FROM work_order_cost_components WHERE invoice_number = ?", (invoice_number,))
+        for wo in costs:
+            c.execute(
+                "INSERT INTO work_order_costs (invoice_number, line_item_number, work_order_number, "
+                " description, voided, saved_subtotal, priced_subtotal, pricing_matches, material_cost, "
+                " cost, complete, missing, est_material_cost_at_sale, est_cost_at_sale, error, priced_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (invoice_number, wo.line_item_number, wo.work_order_number, wo.description,
+                 int(wo.voided), wo.saved_subtotal, wo.priced_subtotal, int(wo.pricing_matches),
+                 wo.material_cost, wo.cost, int(wo.complete), ",".join(wo.missing) or None,
+                 wo.est_material_cost_at_sale, wo.est_cost_at_sale, wo.error, now),
+            )
+            c.executemany(
+                "INSERT INTO work_order_cost_components "
+                "(invoice_number, line_item_number, seq, name, kind, cost, retail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(invoice_number, wo.line_item_number, i, p.name, p.kind, p.cost, p.retail)
+                 for i, p in enumerate(wo.components)],
+            )
+        wo_errors = [wo.error for wo in costs if wo.error]
+        error = error or ("; ".join(wo_errors) if wo_errors else None)
+        status = "not_found" if row is None and error is None else ("error" if error else "ok")
+        c.execute(
+            "INSERT OR REPLACE INTO cost_invoices (invoice_number, invoice_id, revision_number, voided, "
+            " work_orders, status, error, priced_at, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (invoice_number, (row or {}).get("ID"), (row or {}).get("RevisionNumber"),
+             int(bool((row or {}).get("IsVoided"))), len(costs), status, error, now, now),
+        )
+        c.commit()
+
+    def mark_invoice_checked(self, invoice_number: int, voided: bool) -> None:
+        """Looked again, revision unchanged: keep the frozen costs, refresh the voided flag."""
+        self._conn.execute(
+            "UPDATE cost_invoices SET checked_at = ?, voided = ? WHERE invoice_number = ?",
+            (_now(), int(voided), invoice_number),
+        )
+        self._conn.execute(
+            "UPDATE work_order_costs SET voided = ? WHERE invoice_number = ?",
+            (int(voided), invoice_number),
+        )
+        self._conn.commit()
+
+    def retag_glazing(self) -> int:
+        """Relabel 'other' components that are glazing by name (rows priced before kinds matched
+        loosely). Labels only: glazing carries no real cost either way."""
+        from cloud.lifesaver.cogs import component_kind
+
+        rows = self._conn.execute(
+            "SELECT DISTINCT name FROM work_order_cost_components WHERE kind = 'other'").fetchall()
+        names = [r[0] for r in rows if component_kind(r[0]) == "glazing"]
+        self._conn.executemany(
+            "UPDATE work_order_cost_components SET kind = 'glazing' WHERE kind = 'other' AND name = ?",
+            [(n,) for n in names])
+        self._conn.commit()
+        return len(names)
+
+    def cost_status(self) -> dict:
+        r = self._conn.execute(
+            "SELECT COUNT(*) AS invoices, SUM(status = 'ok') AS ok, SUM(status = 'error') AS errors, "
+            "SUM(status = 'not_found') AS not_found, MAX(priced_at) AS last_priced FROM cost_invoices"
+        ).fetchone()
+        w = self._conn.execute(
+            "SELECT COUNT(*) AS work_orders, SUM(pricing_matches AND complete) AS exact, "
+            "SUM(NOT complete) AS incomplete, ROUND(SUM(saved_subtotal), 2) AS sales, "
+            "ROUND(SUM(CASE WHEN complete THEN saved_subtotal END), 2) AS sales_complete, "
+            "ROUND(SUM(CASE WHEN complete THEN est_material_cost_at_sale END), 2) AS est_material_cost_complete, "
+            "ROUND(SUM(CASE WHEN complete THEN est_cost_at_sale END), 2) AS est_cost_complete "
+            "FROM work_order_costs WHERE voided = 0"
+        ).fetchone()
+        return {"invoices": dict(r), "work_orders_not_voided": dict(w)}
 
     # --- visits ---------------------------------------------------------
 
