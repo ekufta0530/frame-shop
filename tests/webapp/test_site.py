@@ -21,6 +21,12 @@ ONPREM_ROWS = [(1, 10, "2024-03-02", 200.0, "Delivered"), (2, 10, "2025-01-15", 
                (3, 12, "2025-02-10", 300.0, "Live"), (4, 12, "2025-08-04", 40.0, "Done"),
                (5, 13, "2025-08-30", 55.0, "Delivered")]
 
+COMP_ROWS = [(2, "2025-01-15", "Delivered", "Moulding", "L1", "LARSON", 6.0, 80.0, 24.0),
+             (3, "2025-02-10", "Live", "Moulding", "L1", "LARSON", 8.0, 120.0, 36.0),
+             (3, "2025-02-10", "Live", "Glazing", "Museum", "(none)", None, 60.0, None),
+             (4, "2025-08-04", "Void", "Mat", "A1", "ARTIQUE", None, 30.0, 12.0),
+             (1, "2024-03-02", "Delivered", "Mat", "A1", "ARTIQUE", None, 25.0, 10.0)]
+
 
 @pytest.fixture
 def stores(tmp_path):
@@ -33,6 +39,9 @@ def stores(tmp_path):
     c = sqlite3.connect(tmp_path / "lifesaver.sqlite")
     c.execute("CREATE TABLE wo_facts (wo_no, cust_no, order_date, subtotal, status)")
     c.executemany("INSERT INTO wo_facts VALUES (?, ?, ?, ?, ?)", ONPREM_ROWS)
+    c.execute("CREATE TABLE comp_facts (wo_no, order_date, status, comp_kind, comp_name, comp_vendor, comp_feet, "
+              "comp_net_price, comp_cost)")
+    c.executemany("INSERT INTO comp_facts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", COMP_ROWS)
     c.commit()
     c.close()
     return [Store(id="shop", name="Shop", tier="cloud", data=str(tmp_path / "cloud.db")),
@@ -314,3 +323,64 @@ def test_connect_link_is_admin_only(signed_in, monkeypatch):
     assert r["enabled"] is True and r["url"].endswith("/mcp/tok123")
     monkeypatch.setattr(server.mcp_server, "TOKEN", "")
     assert signed_in("boss@gmail.com").get("/api/connect").json() == {"enabled": False, "url": None}
+
+
+# --- product performance -----------------------------------------------------------------------
+
+def test_products_rolls_up_items_per_store_and_skips_voids(client):
+    r = client.get("/api/products?date_from=2025-01-01").json()
+    by = {s["id"]: s for s in r["stores"]}
+    assert set(by) == {"shop", "mason"}
+    mason = by["mason"]
+    assert mason["on_prem"] and mason["has_costs"] and mason["error"] is None
+    items = {(i["kind"], i["name"]): i for i in mason["items"]}
+    assert set(items) == {("Moulding", "L1"), ("Glazing", "Museum")}  # the void mat and the 2024 mat are out
+    l1 = items[("Moulding", "L1")]
+    assert (l1["uses"], l1["jobs"], l1["feet"], l1["sales"], l1["cost_sales"], l1["cost"]) == (2, 2, 14.0, 200.0, 200.0, 60.0)
+    assert items[("Glazing", "Museum")]["cost"] is None
+    assert {(m["month"], m["kind"]) for m in mason["monthly"]} == {("2025-01", "Moulding"), ("2025-02", "Moulding"), ("2025-02", "Glazing")}
+    # a cloud store without captured costs is listed, just without items
+    assert by["shop"]["items"] == [] and by["shop"]["has_costs"] is False
+
+
+def test_products_rejects_bad_dates(client):
+    assert client.get("/api/products?date_from=yesterday").status_code == 422
+
+
+def test_an_owner_gets_products_for_their_store_only(signed_in):
+    r = signed_in("owner@gmail.com").get("/api/products").json()
+    assert [s["id"] for s in r["stores"]] == ["mason"]
+    r = signed_in("boss@gmail.com").get("/api/products").json()
+    assert [s["id"] for s in r["stores"]] == ["shop", "mason"]
+
+
+def test_cloud_products_scale_old_prices_and_skip_incomplete_costs(tmp_path):
+    from webapp.products import store_products
+    db = tmp_path / "reports.db"
+    c = sqlite3.connect(db)
+    c.executescript("""
+    CREATE TABLE wo_facts (wo_no, order_date, status);
+    INSERT INTO wo_facts VALUES (11, '2026-12-01', 'OnOrder'), (12, '2025-01-05', 'Delivered'),
+                                (13, '2025-02-01', 'Delivered'), (14, '2026-12-02', 'Void');
+    CREATE TABLE work_order_costs (invoice_number, line_item_number, work_order_number, voided, saved_subtotal,
+                                   priced_subtotal, pricing_matches, complete);
+    INSERT INTO work_order_costs VALUES (10, 1, 11, 0, 200, 200, 1, 1),   -- exact
+                                        (11, 1, 12, 0, 180, 200, 0, 1),   -- prices moved: scale by 0.9
+                                        (12, 1, 13, 0, 300, 100, 0, 0),   -- an item left the catalog
+                                        (13, 1, 14, 0, 100, 100, 1, 1);   -- voided order
+    CREATE TABLE work_order_cost_components (invoice_number, line_item_number, seq, name, kind, cost, retail);
+    INSERT INTO work_order_cost_components VALUES
+      (10, 1, 0, 'DC1', 'moulding', 40, 120), (10, 1, 1, 'Museum Glass', 'glazing', 50, 45),
+      (11, 1, 0, 'DC1', 'moulding', 50, 150), (12, 1, 0, 'A1', 'mat', 10, 30), (13, 1, 0, 'DC1', 'moulding', 9, 9);
+    """)
+    c.commit()
+    c.close()
+    d = store_products(db, False, "2000-01-01", "9999-12-31")
+    items = {(i["kind"], i["name"]): i for i in d["items"]}
+    dc1 = items[("Moulding", "DC1")]
+    assert dc1["uses"] == 2 and dc1["sales"] == 120 + 135 and dc1["cost"] == 40 + 45 and dc1["cost_sales"] == 255
+    glass = items[("Glazing", "Museum Glass")]
+    assert glass["sales"] == 45 and glass["cost"] is None  # glazing is never cost of goods
+    a1 = items[("Mat", "A1")]
+    assert a1["sales"] == 30 and a1["cost"] is None  # incomplete order: sales, no cost
+    assert d["has_costs"] is True

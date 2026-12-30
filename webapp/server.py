@@ -7,6 +7,7 @@ Pages (client-side routes, all served index.html):
     /stores/<id>            one store's dashboard (+ the on-prem section for on-prem stores)
     /stores/<id>/reports    report builder + SQL console (every store; cloud stores have fewer fields)
     /reports                the same over every store pooled (admins only)
+    /products               product performance: sales, cost and margin per item, faceted by store
     /login
     /privacy, /terms        the public privacy policy and terms (served by the API, not the SPA)
     /mcp/<token>            the MCP server for Claude (webapp/mcp_server.py; its own token, not the login)
@@ -29,7 +30,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -44,6 +45,7 @@ from . import mcp_server
 from . import upload
 from .data import manager
 from .insights import insights
+from .products import store_products
 from .legal import PRIVACY_HTML, TERMS_HTML
 from .views import ViewConfig, overview, store_view
 
@@ -206,6 +208,39 @@ def store_insights(store_id: str):
         sd = _on_prem_or_404(snap, store_id)
         return insights(sd.source_path, sd.data_through)
     return _cached(("insights", store_id), build)
+
+
+# --- product performance ---------------------------------------------------------------
+
+_ISO = r"^\d{4}-\d{2}-\d{2}$"
+
+
+@app.get("/api/products")
+def products(request: Request, date_from: str = Query("2000-01-01", pattern=_ISO),
+             date_to: str = Query("9999-12-31", pattern=_ISO)):
+    """Sales, cost and margin per item for every store this user may see (webapp/products.py).
+    Rows carry their store so the page can facet by store without asking again."""
+    snap = manager.snapshot()
+    out = []
+    for i, sd in enumerate(snap.stores):
+        if not users.can_see(request.state.user, sd.store.id):
+            continue
+        entry = {"id": sd.store.id, "name": sd.store.name, "tier": sd.store.tier, "slot": i,
+                 "on_prem": sd.store.on_prem,
+                 "data_through": sd.data_through.isoformat() if sd.data_through else None}
+        if not sd.ok or sd.reports_path is None:
+            out.append(entry | {"error": sd.error or sd.reports_error or "data unavailable",
+                                "has_costs": False, "items": [], "monthly": []})
+            continue
+        try:
+            data = _cached(("products", sd.store.id, date_from, date_to),
+                           lambda _snap, sd=sd: store_products(sd.reports_path, sd.store.on_prem, date_from, date_to))
+        except Exception as e:  # one store's bad data must not hide the others
+            log.exception("products for %s", sd.store.id)
+            data = {"error": f"couldn't read its product data ({type(e).__name__})",
+                    "has_costs": False, "items": [], "monthly": []}
+        out.append(entry | {"error": None} | data)
+    return {"stores": out, "date_from": date_from, "date_to": date_to}
 
 
 # --- report builder ------------------------------------------------------------------

@@ -12,6 +12,7 @@ const Overview = lazy(() => import('./pages/Overview'));
 const Connect = lazy(() => import('./pages/Connect'));
 const Uploads = lazy(() => import('./pages/Uploads'));
 const StorePage = lazy(() => import('./pages/StorePage'));
+const Products = lazy(() => import('./pages/Products'));
 const loading = <div className="page"><div className="loading">Loading…</div></div>;
 
 function ThemeToggle() {
@@ -70,6 +71,7 @@ function App() {
               <span className="dot" style={{ background: storeColor(c, s.slot), opacity: s.ok ? 1 : 0.35 }} />{s.name}
             </NavLink>
           ))}
+          {stores.length > 0 && <NavLink to="/products" className="nav-products">Products</NavLink>}
           {all && <UploadsLink />}
         </nav>
         <div className="spacer" />
@@ -83,6 +85,7 @@ function App() {
         <ErrorBoundary><Suspense fallback={loading}><Routes>
           <Route path="/" element={overview('dashboard')} />
           <Route path="/reports" element={overview('reports')} />
+          <Route path="/products" element={stores.length ? <Products stores={stores} /> : <Navigate to={home} replace />} />
           <Route path="/connect" element={all ? <Connect /> : <Navigate to={home} replace />} />
           <Route path="/uploads" element={all ? <Uploads /> : <Navigate to={home} replace />} />
           <Route path="/uploads/:storeId" element={all ? <Uploads /> : <Navigate to={home} replace />} />
