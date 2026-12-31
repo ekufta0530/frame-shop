@@ -39,13 +39,45 @@ export default function Connect() {
           </div>
 
           <div className="card">
-            <div className="card-head"><h2>In Claude (claude.ai or the desktop app)</h2></div>
-            <ol className="steps">
-              <li>Open <b>Settings → Connectors</b>.</li>
-              <li>Click <b>Add custom connector</b>.</li>
-              <li>Name it <b>Frame Shop</b> and paste the link above as the URL.</li>
-              <li>Leave the OAuth / client ID fields empty and click <b>Add</b>.</li>
-              <li>In a chat, turn the connector on from the <b>+</b> menu, then ask something like <i>"How did each store do last month?"</i></li>
+            <div className="card-head"><h2>In the Claude desktop app</h2></div>
+            <p className="step-intro">You only do this once. It takes about two minutes.</p>
+            <ol className="steps big">
+              <li>
+                On this page, click <b>Copy link</b> (top right of the box above).
+                <div className="step-note">Nothing visible happens. The link is now saved, ready to paste in step 6.</div>
+              </li>
+              <li>Open the <b>Claude</b> app on your computer.</li>
+              <li>
+                In the column on the left, near the bottom, click <b>Explore</b>.
+                <div className="step-note">It's just above <b>Search</b> and your name.</div>
+              </li>
+              <li>
+                At the top of the page, next to the big word <b>Explore</b>, click <b>Plugins</b>.
+                <div className="step-note">Not <b>Artifacts</b>. <b>Plugins</b> is the one to its right.</div>
+              </li>
+              <li>
+                Find the black <b>Add</b> button. It's on the right, at the end of the long <b>Search</b> box. Click it, and in the list that opens, click <b>Add custom connector</b>.
+                <div className="step-note">It's the second item, with a chain-link icon.</div>
+              </li>
+              <li>
+                A box opens. Click in the <b>Server URL</b> field and paste the link: press <b>⌘ Command</b> and <b>V</b> together. Then click the black button in the bottom-right corner of the box.
+              </li>
+              <li>
+                The box now shows the link and two settings. Check them:
+                <ul>
+                  <li><b>Name</b> should say <b>Frame Shop</b>. If it doesn't, type <b>Frame Shop</b>.</li>
+                  <li><b>Sign-in method</b> should say <b>No sign-in</b>. Leave it as it is.</li>
+                  <li>Don't click <b>Add extra header</b>.</li>
+                </ul>
+              </li>
+              <li>Click the black <b>Add</b> button in the bottom-right corner.</li>
+              <li>
+                Check that it worked: <b>Frame Shop</b> now appears in the list under <b>Your plugins</b>.
+              </li>
+              <li>
+                To use it, click <b>New chat</b> (top of the left column) and ask something like <i>"How did each store do last month?"</i>
+                <div className="step-note">If Claude asks for permission to use Frame Shop, click <b>Allow</b>. If it says it can't see the shop's data, click the <b>+</b> next to the message box and make sure <b>Frame Shop</b> is switched on.</div>
+              </li>
             </ol>
           </div>
 
